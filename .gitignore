@@ -1,0 +1,32 @@
+# 大型文件
+cache/
+chemberta_local/
+geneformer_local/
+model_weights/
+weight_DrugCombDB/
+result/
+Data/CCLE_expression.csv
+run.o*
+run.pbs
+logs/
+*.o[0-9]*
+*.err
+*.out
+*.log
+
+# Claude Code / CodeGraph
+.claude/
+.codegraph/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
