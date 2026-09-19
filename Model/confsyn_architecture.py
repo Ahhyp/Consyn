@@ -50,6 +50,7 @@ class ConfidenceGatedFusion(nn.Module):
             (attn_output, _) = self.cross_attn(query=bio_feat, key=graph_feat, value=graph_feat)
         weight_concat = torch.cat([weight_bio, weight_graph], dim=1)
         gate_signal = self.gate_proj(weight_concat)
+        self.last_gate = gate_signal.detach()
         gate_expanded = gate_signal.unsqueeze(1).expand(-1, F, -1)
         gated_output = attn_output * gate_expanded
         if self.attn_direction == 'graph_query':

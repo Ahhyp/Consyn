@@ -2,6 +2,7 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 import numpy as np
 import os
+import random
 from typing import Optional, Dict, Any
 try:
     from transformers import AutoTokenizer
@@ -107,7 +108,12 @@ def collate_fn(batch: list) -> Dict[str, torch.Tensor]:
         result['synergy_scores'] = torch.stack([s['synergy_scores'] for s in batch])
     return result
 
-def define_dataloader(synergy_data: np.ndarray, smiles_dict: Dict[int, str], gene_matrix: np.ndarray, batch_size: int=64, shuffle: bool=False, device: str='cuda:0', precomputed_emb_path: Optional[str]=None, proj_dim: int=256, reg_scores: Optional[np.ndarray]=None, reg_mean: Optional[float]=None, reg_std: Optional[float]=None, num_workers: Optional[int]=None, pathway_activity_matrix: Optional[np.ndarray]=None, shuffle_cell: bool=False, shuffle_cell_seed: int=42):
+def _seed_worker(worker_id: int):
+    worker_seed = torch.initial_seed() % (2 ** 32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+def define_dataloader(synergy_data: np.ndarray, smiles_dict: Dict[int, str], gene_matrix: np.ndarray, batch_size: int=64, shuffle: bool=False, device: str='cuda:0', precomputed_emb_path: Optional[str]=None, proj_dim: int=256, reg_scores: Optional[np.ndarray]=None, reg_mean: Optional[float]=None, reg_std: Optional[float]=None, num_workers: Optional[int]=None, pathway_activity_matrix: Optional[np.ndarray]=None, shuffle_cell: bool=False, shuffle_cell_seed: int=42, generator_seed: Optional[int]=None):
     if num_workers is None:
         num_workers = int(os.environ.get('DEFAULT_NUM_WORKERS', 4))
     precomputed_emb = None
@@ -123,5 +129,7 @@ def define_dataloader(synergy_data: np.ndarray, smiles_dict: Dict[int, str], gen
     combo_data = synergy_data[:, :3]
     labels = synergy_data[:, 3]
     dataset = ConfSynDataset(combo_data=combo_data, labels=labels, smiles_dict=smiles_dict, gene_expr_matrix=gene_matrix, precomputed_emb=precomputed_emb, proj_dim=proj_dim, reg_scores=reg_scores, reg_mean=reg_mean, reg_std=reg_std, pathway_activity_matrix=pathway_activity_matrix, shuffle_cell=shuffle_cell, shuffle_seed=shuffle_cell_seed if shuffle_cell else None)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, collate_fn=collate_fn, num_workers=num_workers, pin_memory=True)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, collate_fn=collate_fn, num_workers=num_workers, pin_memory=True,
+                        worker_init_fn=_seed_worker if num_workers > 0 else None,
+                        generator=(torch.Generator().manual_seed(generator_seed) if generator_seed is not None else None))
     return (loader, dataset)

@@ -3,10 +3,13 @@ import sys
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 os.environ['TRANSFORMERS_CACHE'] = './chemberta_local'
 os.environ['HF_HOME'] = './chemberta_local'
+os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+import time
 import logging
 from datetime import datetime
 from Model.confsyn_architecture import UncertaintyAwareSynergyNet, BioOnlySynergyNet
 from Utils.utils import set_seed_all, EarlyStopping
+from Utils.experiment_io import RunRecorder, entropy_from_prob, OOF_COLUMNS
 from sklearn.model_selection import KFold, train_test_split
 from Utils.loader_utils import define_dataloader
 from Utils.data_prep import *
@@ -25,7 +28,7 @@ from Utils.evaluation import metrics_graph
 from Utils.ranking_loss import pairwise_ranking_loss
 import torch.profiler as profiler
 from Utils.precompute_chemberta import precompute_chemberta_embeddings
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Dict, Optional, Any
 from Utils.hgt_utils import convert_homogeneous_to_hgt, NODE_TYPES, extract_node_indices
 from Utils.pathway_graph import get_graph_with_pathway
 import argparse
@@ -97,6 +100,15 @@ def parse_main_args():
     parser.add_argument('--gradnorm-alpha', type=float, default=1.5, help='GradNorm alpha 参数')
     parser.add_argument('--gradnorm-warmup', type=int, default=5, help='GradNorm 预热轮数')
     parser.add_argument('--epochs', type=int, default=100, help='训练轮数')
+    parser.add_argument('--batch-size',type=int,default=768,dest='batch_size',help='Training batch size')
+    parser.add_argument('--dataset', type=str, default='DrugCombDB', choices=['DrugCombDB', 'OncologyScreen'], help='数据集')
+    parser.add_argument('--split-seed', type=int, default=0, dest='split_seed', help='数据划分种子：决定 test 划分与 5 折 KFold，所有 train seed 共用')
+    parser.add_argument('--train-seed', type=int, default=None, dest='train_seed', help='训练随机性种子（初始化/dropout/shuffle），默认等于 split_seed')
+    parser.add_argument('--variant', type=str, default='full', help='实验变体标签，仅用于输出目录命名与 config.json')
+    parser.add_argument('--no-deterministic', action='store_true', dest='no_deterministic', help='关闭确定性模式（默认开启，用于保证同 seed 可复现）')
+    parser.add_argument('--strict-deterministic', action='store_true', dest='strict_deterministic', help='额外开启 torch.use_deterministic_algorithms（显存约 3 倍，hgt_out_channels=768 时会 OOM）')
+    parser.add_argument('--profile', action='store_true', help='开启 torch profiler 并导出 chrome trace（默认关闭：会产生约 122MB 文件且拖慢首个 epoch）')
+    parser.add_argument('--drop-checkpoints', action='store_true', dest='drop_checkpoints', help='每折评估完成后删除该折 checkpoint（每折约 305MB，批量运行时用于控制磁盘占用）')
     parser.add_argument('--early-stop-patience', type=int, default=15, help='早停耐心值')
     parser.add_argument('--folds', type=int, default=1)
     parser.add_argument('--cv-mode', type=int, nargs='+', default=[1], help='CV mode: 1=sample, 2=cell-line, 3=drug-pair')
@@ -125,11 +137,97 @@ def compute_kl_loss(p, q, pad_mask=None):
     return loss
 
 def data_split(synergy, rd_seed=0):
-    np.random.shuffle(synergy)
+    """Partition into CV pool and held-out test set.
+
+    Uses a dedicated RandomState seeded only by rd_seed, so the partition is a
+    pure function of the split seed: changing the training seed must not move a
+    single sample (revision protocol: one partition, three training seeds).
+    """
+    rng = np.random.RandomState(rd_seed)
+    synergy = np.array(synergy, copy=True)
+    rng.shuffle(synergy)
     (synergy_cv_data, synergy_test) = train_test_split(synergy, test_size=0.1, random_state=rd_seed)
-    np.random.shuffle(synergy_cv_data)
-    np.random.shuffle(synergy_test)
+    rng.shuffle(synergy_cv_data)
+    rng.shuffle(synergy_test)
     return (synergy_cv_data, synergy_test)
+
+def _split_stats(synergy: np.ndarray) -> Dict[str, Any]:
+    if synergy is None or len(synergy) == 0:
+        return {'n_samples': 0, 'n_positive': 0, 'positive_ratio': None, 'n_drugs': 0, 'n_cell_lines': 0, 'n_drug_pairs': 0}
+    labels = synergy[:, 3].astype(float)
+    pairs = set()
+    for (d1, d2) in synergy[:, :2].astype(int):
+        pairs.add((min(d1, d2), max(d1, d2)))
+    return {
+        'n_samples': int(len(synergy)),
+        'n_positive': int((labels >= 0.5).sum()),
+        'positive_ratio': float((labels >= 0.5).mean()),
+        'n_drugs': int(len(np.unique(synergy[:, :2].astype(int)))),
+        'n_cell_lines': int(len(np.unique(synergy[:, 2].astype(int)))),
+        'n_drug_pairs': int(len(pairs)),
+    }
+
+def build_fold_manifest(fold: int, synergy_train: np.ndarray, synergy_valid: np.ndarray, synergy_test: np.ndarray,
+                        cv_mode: int, name_to_depmap: Dict, cell_idx_to_name: Dict,
+                        node_counts: Optional[Dict]=None, edge_index_dict: Optional[Dict]=None,
+                        train_edge_index_dict: Optional[Dict]=None,
+                        reg_norm: Optional[Dict]=None) -> Dict:
+    """Per-fold data partition record plus the graph audit Reviewer 1-2 asks for."""
+    train_ids = set(synergy_train[:, :2].astype(int).reshape(-1).tolist())
+    valid_ids = set(synergy_valid[:, :2].astype(int).reshape(-1).tolist())
+    train_pairs = {(min(int(a), int(b)), max(int(a), int(b))) for (a, b) in synergy_train[:, :2].astype(int)}
+    valid_pairs = {(min(int(a), int(b)), max(int(a), int(b))) for (a, b) in synergy_valid[:, :2].astype(int)}
+    record = {
+        'fold': fold,
+        'cv_mode': cv_mode,
+        'train': _split_stats(synergy_train),
+        'valid': _split_stats(synergy_valid),
+        'test': _split_stats(synergy_test),
+        'held_out': {},
+        'regression_normalisation': reg_norm,
+    }
+    if cv_mode == 2:
+        train_cells = sorted(set(synergy_train[:, 2].astype(int).tolist()))
+        valid_cells = sorted(set(synergy_valid[:, 2].astype(int).tolist()))
+        record['held_out'] = {
+            'held_out_cells': [cell_idx_to_name.get(c, str(c)) for c in valid_cells],
+            'held_out_depmap_ids': [name_to_depmap.get(cell_idx_to_name.get(c, ''), None) for c in valid_cells],
+            'n_held_out_cells': len(valid_cells),
+            'train_cells': [cell_idx_to_name.get(c, str(c)) for c in train_cells],
+        }
+    elif cv_mode == 3:
+        record['held_out'] = {
+            'n_held_out_drug_pairs': len(valid_pairs - train_pairs),
+            'n_held_out_drugs': len(valid_ids - train_ids),
+            'held_out_drugs': sorted(valid_ids - train_ids),
+        }
+    if node_counts is not None and edge_index_dict is not None:
+        full_edges = {str(k): int(v.shape[1]) for (k, v) in edge_index_dict.items()}
+        audit = {
+            'node_counts': {str(k): int(v) for (k, v) in node_counts.items()},
+            'full_graph_edges': full_edges,
+            'train_graph_edges': {str(k): int(v.shape[1]) for (k, v) in (train_edge_index_dict or edge_index_dict).items()},
+            'graph_shared_across_folds': True,
+            'graph_setting': 'fixed-background transductive graph (whole background graph is built once)',
+            'held_out_entities_present_as_nodes_in_train_graph': True,
+        }
+        if cv_mode == 2:
+            held = set(synergy_valid[:, 2].astype(int).tolist())
+            incident = {}
+            for (key, ei) in edge_index_dict.items():
+                (src_type, _, dst_type) = key
+                n = 0
+                if src_type == 'cell':
+                    n += int(np.isin(ei[0].cpu().numpy(), list(held)).sum())
+                if dst_type == 'cell':
+                    n += int(np.isin(ei[1].cpu().numpy(), list(held)).sum())
+                if n:
+                    incident[str(key)] = n
+            audit['held_out_cell_incident_edges_full_graph'] = incident
+            audit['held_out_cell_incident_edges_removed_in_train'] = bool(train_edge_index_dict is not None)
+            audit['held_out_embedding_frozen_in_train'] = False
+        record['graph_audit'] = audit
+    return record
 
 def prepare_pca_features_for_fold(gene_matrix, n_components=68, fit_indices=None, pre_sdcaled=False):
     from sklearn.preprocessing import StandardScaler
@@ -189,7 +287,7 @@ def train(train_loader, model, mmloss, uniloss, graph_data, optimizer, scaler, d
         logger.info(f'🔧 GradNorm activated (alpha={gradnorm_alpha}, warmup={gradnorm_warmup_epochs})')
         gradnorm.initialized = False
     profiler = None
-    if epoch == 0:
+    if epoch == 0 and args.profile:
         profiler = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA], schedule=torch.profiler.schedule(wait=0, warmup=2, active=5, repeat=1), record_shapes=True, with_stack=True)
         profiler.start()
     graph_emb = None
@@ -454,11 +552,11 @@ def train(train_loader, model, mmloss, uniloss, graph_data, optimizer, scaler, d
         auc_graph = roc_auc_score(true_np, pred_prob_graph)
         auc_fusion = roc_auc
         logger.info(f'📊 Epoch {epoch} AUC Breakdown: Bio={auc_bio:.4f}, Graph={auc_graph:.4f}, Fusion={auc_fusion:.4f}')
-        return (ACC, BACC, Prec, Rec, F1, roc_auc, mcc, kappa, ap)
+        return (ACC, BACC, Prec, Rec, F1, roc_auc, mcc, kappa, ap, avg_loss)
     else:
-        return (ACC, BACC, Prec, Rec, F1, roc_auc, mcc, kappa, ap)
+        return (ACC, BACC, Prec, Rec, F1, roc_auc, mcc, kappa, ap, avg_loss)
 
-def test(validLoader, model, graph_data, node_counts, use_hgt=False, use_cache=False, x_dict_hgt: Optional[Dict[str, torch.Tensor]]=None, edge_index_dict_hgt: Optional[Dict[Tuple[str, str, str], torch.Tensor]]=None, reg_mean=None, reg_std=None, ablation_mode: Optional[str]=None, logger=None, use_graph_anchor=False, collect_diagnostics=False):
+def test(validLoader, model, graph_data, node_counts, use_hgt=False, use_cache=False, x_dict_hgt: Optional[Dict[str, torch.Tensor]]=None, edge_index_dict_hgt: Optional[Dict[Tuple[str, str, str], torch.Tensor]]=None, reg_mean=None, reg_std=None, ablation_mode: Optional[str]=None, logger=None, use_graph_anchor=False, collect_diagnostics=False, collect_records=False):
     from Model.graph_anchor_fusion import DiagnosticMetrics
     model.eval()
     (true_ls, pre_ls) = ([], [])
@@ -466,6 +564,7 @@ def test(validLoader, model, graph_data, node_counts, use_hgt=False, use_cache=F
     pred_prob_bio_ls = []
     pred_prob_graph_ls = []
     pred_prob_fusion_ls = []
+    rec = {'graph_index': [], 'label': [], 'score': [], 'fusion': [], 'bio': [], 'graph': [], 'weight_bio': [], 'weight_graph': [], 'gate': []} if collect_records else None
     diagnostics = None
     if use_graph_anchor and collect_diagnostics:
         diagnostics = DiagnosticMetrics(device=str(device))
@@ -502,6 +601,26 @@ def test(validLoader, model, graph_data, node_counts, use_hgt=False, use_cache=F
             assert logits is not None and logits.numel() > 0, f'logits is None or empty for ablation_mode={ablation_mode}'
             true_ls += batch['labels'].cpu().detach().numpy().tolist()
             pre_ls.append(pred_prob)
+            if rec is not None:
+                rec['graph_index'].append(batch['graph_index'].cpu().detach().numpy())
+                rec['label'].append(batch['labels'].cpu().detach().numpy())
+                rec['fusion'].append(pred_prob_fusion.cpu().detach().numpy() if pred_prob_fusion_ls else pred_prob.cpu().detach().numpy())
+                rec['bio'].append(pred_prob_bio_ls[-1].cpu().detach().numpy() if pred_prob_bio_ls else np.full(len(pred_prob), np.nan))
+                rec['graph'].append(pred_prob_graph_ls[-1].cpu().detach().numpy() if pred_prob_graph_ls else np.full(len(pred_prob), np.nan))
+                if 'weight_bio' in outputs and outputs['weight_bio'] is not None:
+                    rec['weight_bio'].append(outputs['weight_bio'].cpu().detach().reshape(-1).numpy())
+                    rec['weight_graph'].append(outputs['weight_graph'].cpu().detach().reshape(-1).numpy())
+                else:
+                    rec['weight_bio'].append(np.full(len(pred_prob), np.nan))
+                    rec['weight_graph'].append(np.full(len(pred_prob), np.nan))
+                gate = getattr(getattr(model, 'conf_fusion', None), 'last_gate', None)
+                if gate is not None and gate.shape[0] == len(pred_prob):
+                    rec['gate'].append(gate.cpu().detach().mean(dim=1).numpy())
+                else:
+                    rec['gate'].append(np.full(len(pred_prob), np.nan))
+                if 'synergy_scores' in batch:
+                    raw = batch['synergy_scores'].cpu().detach().numpy().reshape(-1)
+                    rec['score'].append(raw * reg_std + reg_mean if (reg_mean is not None and reg_std is not None) else raw)
             if diagnostics is not None:
                 diagnostics.update_batch(logits_graph=outputs['logits_graph'].detach(), logits_bio=outputs['logits_bio'].detach(), logits_final=outputs['logits_final'].detach(), router_score=outputs['router_score'].detach(), labels=batch['labels'])
             if 'synergy_scores' in batch and 'score_pred' in outputs:
@@ -531,16 +650,17 @@ def test(validLoader, model, graph_data, node_counts, use_hgt=False, use_cache=F
             (pcc, _) = pearsonr(sp, st)
             (scc, _) = spearmanr(sp, st)
             n = len(sp)
-            concordant = 0
+            concordant = 0.0
             total_pairs = 0
-            for i in range(n):
-                for j in range(i + 1, n):
-                    if st[i] != st[j]:
-                        total_pairs += 1
-                        if sp[i] > sp[j] and st[i] > st[j] or (sp[i] < sp[j] and st[i] < st[j]):
-                            concordant += 1
-                        elif sp[i] == sp[j]:
-                            concordant += 0.5
+            for _start in range(0, n, 1024):
+                _stop = min(_start + 1024, n)
+                sp_i, st_i = sp[_start:_stop, None], st[_start:_stop, None]
+                sp_j, st_j = sp[None, :], st[None, :]
+                _m = (np.arange(n)[None, :] > np.arange(_start, _stop)[:, None]) & (st_i != st_j)
+                total_pairs += int(_m.sum())
+                concordant += float(((((sp_i > sp_j) & (st_i > st_j)) |
+                                      ((sp_i < sp_j) & (st_i < st_j))) & _m).sum())
+                concordant += 0.5 * float(((sp_i == sp_j) & _m).sum())
             ci = concordant / total_pairs if total_pairs > 0 else 0.0
             if reg_mean is not None and reg_std is not None:
                 sp_orig = sp * reg_std + reg_mean
@@ -556,7 +676,38 @@ def test(validLoader, model, graph_data, node_counts, use_hgt=False, use_cache=F
         diag_results = None
         if diagnostics is not None:
             diag_results = diagnostics.compute()
-        return ([ACC, BACC, Prec, Rec, F1, roc_auc, mcc, kappa, ap], y_pred, diag_results, reg_metrics)
+        records = None
+        if rec is not None:
+            import pandas as _pd
+            gi = np.concatenate(rec['graph_index'], axis=0) if rec['graph_index'] else np.zeros((0, 3), dtype=int)
+            n_rec = len(gi)
+            fusion_np = np.concatenate(rec['fusion']) if rec['fusion'] else np.zeros(0)
+            bio_np = np.concatenate(rec['bio']) if rec['bio'] else np.zeros(0)
+            graph_np = np.concatenate(rec['graph']) if rec['graph'] else np.zeros(0)
+            pred_z = np.concatenate(score_preds) if score_preds else np.full(n_rec, np.nan)
+            if reg_mean is not None and reg_std is not None and len(pred_z):
+                pred_raw = pred_z * reg_std + reg_mean
+            else:
+                pred_raw = pred_z
+            records = _pd.DataFrame({
+                'row_in_fold': np.arange(n_rec),
+                'drug1': gi[:, 0] if n_rec else np.zeros(0, dtype=int),
+                'drug2': gi[:, 1] if n_rec else np.zeros(0, dtype=int),
+                'cell_line': gi[:, 2] if n_rec else np.zeros(0, dtype=int),
+                'label': np.concatenate(rec['label']) if rec['label'] else np.zeros(0),
+                'synergy_score': np.concatenate(rec['score']) if rec['score'] else np.full(n_rec, np.nan),
+                'fusion_prob': fusion_np,
+                'bio_prob': bio_np,
+                'graph_prob': graph_np,
+                'regression_pred': pred_raw,
+                'regression_pred_z': pred_z,
+                'bio_entropy': entropy_from_prob(bio_np) if len(bio_np) else np.full(n_rec, np.nan),
+                'graph_entropy': entropy_from_prob(graph_np) if len(graph_np) else np.full(n_rec, np.nan),
+                'bio_weight': np.concatenate(rec['weight_bio']) if rec['weight_bio'] else np.full(n_rec, np.nan),
+                'graph_weight': np.concatenate(rec['weight_graph']) if rec['weight_graph'] else np.full(n_rec, np.nan),
+                'gate_mean': np.concatenate(rec['gate']) if rec['gate'] else np.full(n_rec, np.nan),
+            })
+        return ([ACC, BACC, Prec, Rec, F1, roc_auc, mcc, kappa, ap], y_pred, diag_results, reg_metrics, records)
 if __name__ == '__main__':
     args = parse_main_args()
     logger = logging.getLogger('ConfSyn')
@@ -581,9 +732,11 @@ if __name__ == '__main__':
     hgt_heads = args.hgt_heads
     hgt_layers = args.hgt_layers
     epochs = args.epochs
+    batch_size = args.batch_size
     cv_mode_ls = args.cv_mode
-    dataset_name = 'DrugCombDB'
-    seed = 0
+    dataset_name = args.dataset
+    seed = args.split_seed
+    train_seed = args.train_seed if args.train_seed is not None else args.split_seed
     use_cache = True
     graph_update_freq = 1
     use_r_drop = args.use_r_drop
@@ -631,6 +784,16 @@ if __name__ == '__main__':
         path = './result/paper/' + timestamp + '/'
     weight_path = path + f'weight_{dataset_name}/'
     result_path = path + f'result_cls_{dataset_name}/'
+    runs_path = path + 'runs/'
+    os.makedirs(runs_path, exist_ok=True)
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu'
+    gpu_total_memory_gb = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 2) if torch.cuda.is_available() else None
+    if not args.no_deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    if args.strict_deterministic:
+        logger.info('⚠️ 开启 torch.use_deterministic_algorithms：注意 hgt_out_channels=768 时整图前向显存约增加 3 倍，32GB 卡会 OOM')
+        torch.use_deterministic_algorithms(True, warn_only=True)
     os.makedirs(weight_path, exist_ok=True)
     os.makedirs(result_path, exist_ok=True)
     if not logger.handlers:
@@ -740,7 +903,28 @@ if __name__ == '__main__':
     cell_idx_to_name = {idx: name for (name, idx) in cell_name_to_idx.items()}
     print('cell_idx_to_name:', cell_idx_to_name)
     for cv_mode in cv_mode_ls:
-        set_seed_all(seed)
+        set_seed_all(train_seed, deterministic=not args.no_deterministic)
+        run_name = f'{dataset_name}_cv{cv_mode}_{args.variant}_split{seed}_train{train_seed}'
+        recorder = RunRecorder(run_dir=os.path.join(runs_path, run_name), run_name=run_name, config={
+            'dataset': dataset_name, 'cv_mode': cv_mode, 'variant': args.variant,
+            'split_seed': seed, 'train_seed': train_seed, 'folds': folds, 'epochs': epochs,
+            'batch_size': batch_size, 'learning_rate': learning_rate,
+            'optimizer': 'AdamW', 'scheduler': 'OneCycleLR', 'early_stop_patience': 40,
+            'checkpoint_selection_metric': 'val_auc', 'early_stopping_metric': 'val_auc',
+            'max_epochs': epochs, 'primary_classification_metric': 'AUC',
+            'bio_lr_multiplier': bio_lr_multiplier,
+            'hgt_layers': hgt_layers, 'hgt_heads': hgt_heads, 'hgt_out_channels': hgt_out_channels,
+            'hgt_dropout': hgt_dropout, 'proj_dim': proj_dim,
+            'fusion_type': fusion_type, 'ablation_mode': ablation_mode,
+            'gamma_reg': gamma_reg, 'gamma_uni_bio': gamma_uni_bio, 'gamma_uni_graph': gamma_uni_graph,
+            'alpha': alpha, 'beta': beta, 'gamma_recon': gamma_recon, 'lambda_entropy': lambda_entropy,
+            'lambda_rank': lambda_rank, 'rank_mode': rank_mode, 'use_r_drop': use_r_drop,
+            'use_pathway': use_pathway, 'deterministic': not args.no_deterministic,
+            'strict_deterministic': args.strict_deterministic, 'profile': args.profile,
+            'drop_checkpoints': args.drop_checkpoints,
+            'gpu_name': gpu_name, 'gpu_total_memory_gb': gpu_total_memory_gb,
+            'repo_dir': os.getcwd(), 'argv': sys.argv,
+        })
         all_ACC = np.zeros((folds, 1))
         all_BACC = np.zeros((folds, 1))
         all_Prec = np.zeros((folds, 1))
@@ -757,7 +941,7 @@ if __name__ == '__main__':
         all_CI = np.zeros((folds, 1))
         all_result = []
         fold_num = 0
-        (synergy_cv, synergy_test) = data_split(synergy_data)
+        (synergy_cv, synergy_test) = data_split(synergy_data, rd_seed=seed)
         if cv_mode == 1:
             cv_data = synergy_cv
         elif cv_mode == 2:
@@ -766,7 +950,12 @@ if __name__ == '__main__':
             cv_data = np.unique(np.vstack([synergy_cv[:, 0], synergy_cv[:, 1]]), axis=1).T
         kf = KFold(n_splits=5, shuffle=True, random_state=seed)
         huber_loss_fn = HuberLoss(delta=1.0)
+        manifest_folds = []
         for (split, (train_index, validation_index)) in enumerate(kf.split(cv_data)):
+            fold_start = time.time()
+            set_seed_all(train_seed * 1000 + fold_num, deterministic=not args.no_deterministic)
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
             if cv_mode == 1:
                 (synergy_train, synergy_validation) = (cv_data[train_index, :], cv_data[validation_index, :])
             elif cv_mode == 2:
@@ -780,6 +969,10 @@ if __name__ == '__main__':
             train_reg_scores = extract_reg_scores(synergy_train, drug_synergy_reg)
             valid_reg_scores = extract_reg_scores(synergy_validation, drug_synergy_reg)
             test_reg_scores = extract_reg_scores(synergy_test, drug_synergy_reg)
+            # 回归目标的归一化统计量只由当前折的训练集计算，绝不触碰 validation/test 标签
+            fold_reg_mean = float(np.mean(train_reg_scores))
+            fold_reg_std = float(np.std(train_reg_scores)) + 1e-08
+            logger.info(f'📐 Fold {fold_num} regression normalisation (train-only): mean={fold_reg_mean:.6f}, std={fold_reg_std:.6f}')
             train_cell_indices = np.unique(synergy_train[:, 2]).astype(int)
             train_depmap_ids = get_train_depmap_ids(synergy_train=synergy_train, cell_name_to_idx=cell_name_to_idx, name_to_depmap=name_to_depmap)
             print(f'   🧬 Fold {split}: 训练集细胞数 {len(train_depmap_ids)}, 计算通路活性...')
@@ -807,9 +1000,9 @@ if __name__ == '__main__':
                 test_cline_names = cv_data[validation_index]
                 test_normalized = arg_gene_matrix[test_cline_names]
                 logger.info(f'📊 Test set after norm: mean={test_normalized.mean():.6f}, std={test_normalized.std():.6f}')
-            (trainLoader, _) = define_dataloader(synergy_data=synergy_train, smiles_dict=smiles_dict, gene_matrix=arg_gene_matrix, batch_size=batch_size, shuffle=True, device=str(device), precomputed_emb_path=PRECOMPUTE_PATH, proj_dim=proj_dim, reg_scores=train_reg_scores, reg_mean=synergy_mean, reg_std=synergy_std, pathway_activity_matrix=pathway_matrix, shuffle_cell=args.shuffle_cell_train, shuffle_cell_seed=args.shuffle_cell_seed)
-            (validLoader, _) = define_dataloader(synergy_data=synergy_validation, smiles_dict=smiles_dict, gene_matrix=arg_gene_matrix, batch_size=batch_size, shuffle=False, device=str(device), precomputed_emb_path=PRECOMPUTE_PATH, proj_dim=proj_dim, reg_scores=valid_reg_scores, reg_mean=synergy_mean, reg_std=synergy_std, pathway_activity_matrix=pathway_matrix, shuffle_cell=False)
-            (testLoader, _) = define_dataloader(synergy_data=synergy_test, smiles_dict=smiles_dict, gene_matrix=arg_gene_matrix, batch_size=batch_size, shuffle=False, device=str(device), precomputed_emb_path=PRECOMPUTE_PATH, proj_dim=proj_dim, reg_scores=test_reg_scores, reg_mean=synergy_mean, reg_std=synergy_std, pathway_activity_matrix=pathway_matrix, shuffle_cell=False)
+            (trainLoader, _) = define_dataloader(synergy_data=synergy_train, smiles_dict=smiles_dict, gene_matrix=arg_gene_matrix, batch_size=batch_size, shuffle=True, device=str(device), precomputed_emb_path=PRECOMPUTE_PATH, proj_dim=proj_dim, reg_scores=train_reg_scores, reg_mean=fold_reg_mean, reg_std=fold_reg_std, pathway_activity_matrix=pathway_matrix, shuffle_cell=args.shuffle_cell_train, shuffle_cell_seed=args.shuffle_cell_seed, generator_seed=train_seed * 1000 + fold_num)
+            (validLoader, _) = define_dataloader(synergy_data=synergy_validation, smiles_dict=smiles_dict, gene_matrix=arg_gene_matrix, batch_size=batch_size, shuffle=False, device=str(device), precomputed_emb_path=PRECOMPUTE_PATH, proj_dim=proj_dim, reg_scores=valid_reg_scores, reg_mean=fold_reg_mean, reg_std=fold_reg_std, pathway_activity_matrix=pathway_matrix, shuffle_cell=False)
+            (testLoader, _) = define_dataloader(synergy_data=synergy_test, smiles_dict=smiles_dict, gene_matrix=arg_gene_matrix, batch_size=batch_size, shuffle=False, device=str(device), precomputed_emb_path=PRECOMPUTE_PATH, proj_dim=proj_dim, reg_scores=test_reg_scores, reg_mean=fold_reg_mean, reg_std=fold_reg_std, pathway_activity_matrix=pathway_matrix, shuffle_cell=False)
             if cv_mode == 2 and USE_HGT:
                 train_cell_local = torch.tensor(np.sort(train_name), dtype=torch.long, device=device)
                 x_dict_hgt_train = {k: v.clone() for (k, v) in x_dict_hgt.items()}
@@ -838,6 +1031,13 @@ if __name__ == '__main__':
             else:
                 x_dict_hgt_train = x_dict_hgt
                 edge_index_dict_hgt_train = edge_index_dict_hgt
+            manifest_folds.append(build_fold_manifest(fold_num, synergy_train, synergy_validation, synergy_test,
+                                                      cv_mode=cv_mode, name_to_depmap=name_to_depmap,
+                                                      cell_idx_to_name=cell_idx_to_name,
+                                                      node_counts=node_counts if USE_HGT else None,
+                                                      edge_index_dict=edge_index_dict_hgt if USE_HGT else None,
+                                                      train_edge_index_dict=edge_index_dict_hgt_train if USE_HGT else None,
+                                                      reg_norm={'source': 'train split of this fold only', 'mean': fold_reg_mean, 'std': fold_reg_std}))
             edge_types_list = list(edge_index_dict_hgt.keys()) if USE_HGT else None
             if args.use_pathway_graph:
                 model_node_types = ['cell', 'drug', 'protein', 'pathway']
@@ -851,7 +1051,7 @@ if __name__ == '__main__':
                 logger.info('🔧 Using BioOnlySynergyNet for ablation study.')
             else:
                 model = UncertaintyAwareSynergyNet(in_feats=300, hid_feats=600, out_feats=300, logger=logger, num_relations=6, proj_dim=proj_dim, hgt_dropout=hgt_dropout, hgt_layers=hgt_layers, hgt_heads=hgt_heads, hgt_out_channels=hgt_out_channels, use_pca=use_pca, use_hvg=use_hvg, top_k_genes=top_k_genes, cell_dropout=cell_dropout, cell_hidden_dim=cell_hidden_dim, use_cell_ae_decoder=use_cell_ae_decoder, dae_noise_std=dae_noise_std, lambda_entropy=lambda_entropy, drug_encoder_unfreeze_last_n=args.drug_encoder_unfreeze_last_n, node_types=model_node_types, edge_types=edge_types_list, node_feat_dims=model_node_feat_dims, fusion_type=fusion_type, ablation_mode=ablation_mode, use_pathway=use_pathway, pathway_dim=pathway_dim, pathway_dropout=pathway_dropout, graph_drop_prob=graph_drop_prob, bio_cell_drop_prob=bio_cell_drop_prob, final_bio_weight=final_bio_weight, final_graph_weight=final_graph_weight, use_cond_readout=args.use_cond_readout, use_graph_anchor=args.use_graph_anchor, fusion_attn_direction=args.fusion_attn_direction).to(device)
-            stopper = EarlyStopping(mode='higher', filename=weight_path + f'cv_{dataset_name}_mode_' + str(cv_mode) + '_fold_num_' + str(fold_num) + '.pth', patience=40)
+            stopper = EarlyStopping(mode='higher', metric='roc_auc_score', filename=weight_path + f'cv_{dataset_name}_mode_' + str(cv_mode) + '_fold_num_' + str(fold_num) + '.pth', patience=40)
             bio_params = []
             graph_params = []
             other_params = []
@@ -874,10 +1074,19 @@ if __name__ == '__main__':
             uniloss = UnimodalAuxiliaryLoss()
             scaler = GradScaler(enabled=True)
             cached_graph_emb = None
+            fold_epoch_seconds = []
             for epoch in range(epochs):
+                _t_epoch = time.time()
                 train_kwargs = dict(train_loader=trainLoader, model=model, mmloss=mmloss, uniloss=uniloss, graph_data=data, optimizer=optimizer, scaler=scaler, device=device, scheduler=scheduler, alpha=alpha, beta=beta, gamma_reg=gamma_reg, gamma_recon=gamma_recon, gamma_uni_bio=gamma_uni_bio, gamma_uni_graph=gamma_uni_graph, lambda_entropy=lambda_entropy, logger=logger, epoch=epoch, node_counts=node_counts, use_r_drop=use_r_drop, use_hgt=USE_HGT, x_dict_hgt=x_dict_hgt_train if USE_HGT else None, edge_index_dict_hgt=edge_index_dict_hgt_train if USE_HGT else None, use_gradnorm=use_gradnorm, gradnorm_alpha=gradnorm_alpha, gradnorm_warmup_epochs=gradnorm_warmup_epochs, ablation_mode=ablation_mode, lambda_rank=lambda_rank, rank_margin=rank_margin, rank_temp=rank_temp, rank_mode=rank_mode, lambda_kd=args.lambda_kd, lambda_router=args.lambda_router)
                 train_metric = train(**train_kwargs)
-                (val_metric, _, val_diag, val_reg) = test(validLoader, model, data, node_counts=node_counts, use_cache=True, use_hgt=USE_HGT, x_dict_hgt=x_dict_hgt if USE_HGT else None, edge_index_dict_hgt=edge_index_dict_hgt if USE_HGT else None, reg_mean=synergy_mean, reg_std=synergy_std, ablation_mode=ablation_mode, logger=logger, use_graph_anchor=args.use_graph_anchor, collect_diagnostics=True)
+                (val_metric, _, val_diag, val_reg, _) = test(validLoader, model, data, node_counts=node_counts, use_cache=True, use_hgt=USE_HGT, x_dict_hgt=x_dict_hgt if USE_HGT else None, edge_index_dict_hgt=edge_index_dict_hgt if USE_HGT else None, reg_mean=fold_reg_mean, reg_std=fold_reg_std, ablation_mode=ablation_mode, logger=logger, use_graph_anchor=args.use_graph_anchor, collect_diagnostics=True)
+                fold_epoch_seconds.append(time.time() - _t_epoch)
+                recorder.add_curve_rows([{
+                    'fold': fold_num, 'epoch': epoch, 'train_loss': float(train_metric[9]),
+                    'train_ACC': float(train_metric[0]), 'train_AUC': float(train_metric[5]),
+                    'val_ACC': float(val_metric[0]), 'val_AUC': float(val_metric[5]),
+                    'lr': float(optimizer.param_groups[0]['lr']), 'epoch_seconds': round(fold_epoch_seconds[-1], 3),
+                }])
                 if val_diag is not None and epoch % 5 == 0:
                     logger.info(f"📊 [Epoch {epoch}] Anchor Diagnostics: rescue_rate={val_diag['rescue_rate']:.4f}, damage_rate={val_diag['damage_rate']:.4f}, mean_r(graph_correct)={val_diag['mean_r_graph_correct']:.4f}, mean_r(graph_wrong)={val_diag['mean_r_graph_wrong']:.4f}, corr_ratio={val_diag['corr_ratio']:.6f}")
                 e_tables = PrettyTable(['Epoch', 'ACC', 'BACC', 'Prec', 'Rec', 'F1', 'AUC', 'MCC', 'kappa', 'ap'])
@@ -893,11 +1102,19 @@ if __name__ == '__main__':
                         r_tables.float_format = '.4'
                         r_tables.add_row([epoch, val_reg['RMSE'], val_reg['MAE'], val_reg['PCC'], val_reg['SCC'], val_reg['CI']])
                         logger.info('\n' + str(r_tables))
-                early_stop = stopper.step(val_metric[0], model)
+                # 协议冻结：checkpoint 选择与早停都监控 validation ROC-AUC（val_metric[5]），与论文方法一致
+                early_stop = stopper.step(val_metric[5], model)
                 if early_stop:
                     break
             stopper.load_checkpoint(model)
-            (test_metric, predict, test_diag, reg_metrics) = test(testLoader, model, data, node_counts=node_counts, use_cache=True, use_hgt=USE_HGT, x_dict_hgt=x_dict_hgt if USE_HGT else None, edge_index_dict_hgt=edge_index_dict_hgt if USE_HGT else None, ablation_mode=ablation_mode, logger=logger, use_graph_anchor=args.use_graph_anchor, collect_diagnostics=True)
+            t_oof = time.time()
+            (_, _, _, _, oof_records) = test(validLoader, model, data, node_counts=node_counts, use_cache=True, use_hgt=USE_HGT, x_dict_hgt=x_dict_hgt if USE_HGT else None, edge_index_dict_hgt=edge_index_dict_hgt if USE_HGT else None, reg_mean=fold_reg_mean, reg_std=fold_reg_std, ablation_mode=ablation_mode, logger=None, use_graph_anchor=args.use_graph_anchor, collect_diagnostics=False, collect_records=True)
+            oof_seconds = time.time() - t_oof
+            if oof_records is not None:
+                oof_records.insert(0, 'fold', fold_num)
+            (test_metric, predict, test_diag, reg_metrics, test_records) = test(testLoader, model, data, node_counts=node_counts, use_cache=True, use_hgt=USE_HGT, x_dict_hgt=x_dict_hgt if USE_HGT else None, edge_index_dict_hgt=edge_index_dict_hgt if USE_HGT else None, reg_mean=fold_reg_mean, reg_std=fold_reg_std, ablation_mode=ablation_mode, logger=logger, use_graph_anchor=args.use_graph_anchor, collect_diagnostics=True, collect_records=True)
+            if test_records is not None:
+                test_records.insert(0, 'fold', fold_num)
             e_tables = PrettyTable(['ACC', 'BACC', 'Prec', 'Rec', 'F1', 'AUC', 'MCC', 'kappa', 'ap'])
             e_tables.float_format = '.3'
             e_tables.add_row(test_metric)
@@ -933,9 +1150,44 @@ if __name__ == '__main__':
                 all_CI[split] = reg_metrics['CI']
             temp = [test_metric[0], test_metric[1], test_metric[2], test_metric[3], test_metric[4], test_metric[5], test_metric[6], test_metric[7], test_metric[8]]
             all_result.append(temp)
+            fold_metrics = {'reg_norm_mean': fold_reg_mean, 'reg_norm_std': fold_reg_std, 'ACC': test_metric[0], 'BACC': test_metric[1], 'Prec': test_metric[2], 'Rec': test_metric[3], 'F1': test_metric[4], 'AUC': test_metric[5], 'MCC': test_metric[6], 'kappa': test_metric[7], 'ap': test_metric[8]}
+            if reg_metrics is not None:
+                fold_metrics.update({k: reg_metrics[k] for k in ('RMSE', 'MAE', 'PCC', 'SCC', 'CI')})
+            recorder.add_fold(fold=fold_num, val_records=oof_records, test_records=test_records, metrics=fold_metrics, runtime={
+                'fold_seconds': round(time.time() - fold_start, 2),
+                'epochs_ran': len(fold_epoch_seconds),
+                'early_stopped': len(fold_epoch_seconds) < epochs,
+                'epoch_seconds_mean': round(float(np.mean(fold_epoch_seconds)), 3) if fold_epoch_seconds else None,
+                'oof_eval_seconds': round(oof_seconds, 2),
+                'best_val_AUC': float(stopper.best_score) if stopper.best_score is not None else None,
+                'best_checkpoint_epoch': int(stopper.timestep),
+                'checkpoint_selection_metric': 'val_auc',
+                'early_stopping_metric': 'val_auc',
+                'params_total': int(sum(p.numel() for p in model.parameters())),
+                'params_trainable': int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+                'params_frozen': int(sum(p.numel() for p in model.parameters() if not p.requires_grad)),
+                'peak_gpu_memory_gb': round(torch.cuda.max_memory_allocated() / 1e9, 3) if torch.cuda.is_available() else None,
+                'train_samples': int(len(synergy_train)),
+                'train_samples_per_second': round(len(synergy_train) / float(np.mean(fold_epoch_seconds)), 2) if fold_epoch_seconds else None,
+            })
+            if args.drop_checkpoints and stopper.filename and os.path.exists(stopper.filename):
+                os.remove(stopper.filename)
+                logger.info(f'🧹 已删除 Fold {fold_num} checkpoint: {stopper.filename}')
             fold_num += 1
             if fold_num == folds:
                 break
+        recorder.set_split_manifest({
+            'dataset': dataset_name, 'cv_mode': cv_mode, 'variant': args.variant,
+            'split_seed': seed, 'train_seed': train_seed, 'n_folds': folds,
+            'test_split_seed': seed, 'kfold_random_state': seed,
+            'fold_seed_rule': 'set_seed_all(train_seed * 1000 + fold)',
+            'n_cv_samples': int(len(synergy_cv)), 'n_test_samples': int(len(synergy_test)),
+            'graph_nodes': {str(k): int(v) for (k, v) in node_counts.items()},
+            'folds': manifest_folds,
+        })
+        run_summary = recorder.finalize()
+        logger.info(f'📦 输出已写入: {os.path.join(runs_path, run_name)}')
+        logger.info(f"   OOF n={run_summary['oof_n_samples']} | OOF AUC={run_summary['oof'].get('AUC')} | per-fold mean AUC={run_summary['per_fold_mean'].get('AUC')}")
         if args.run_diagnosis:
             logger.info('\n' + '=' * 70)
             logger.info('📊 Gate Fusion 诊断实验开始 (G 老师建议)')

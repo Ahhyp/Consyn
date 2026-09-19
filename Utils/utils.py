@@ -1,13 +1,26 @@
 import datetime
+import os
+
 import torch
 import random
 import numpy as np
 
-def set_seed_all(seed):
+def set_seed_all(seed, deterministic=True):
+    """Seed every RNG used by the run.
+
+    deterministic=True also pins cuDNN to deterministic kernels and disables its
+    autotuner. Note: torch.use_deterministic_algorithms is deliberately NOT set
+    here -- at hgt_out_channels=768 the deterministic scatter kernels need ~3x
+    the memory of the atomic ones and OOM the graph forward on a 32GB card.
+    """
+    os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 class EarlyStopping(object):
 

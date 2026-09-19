@@ -30,3 +30,8 @@ __pycache__/
 # OS
 .DS_Store
 Thumbs.db
+
+# revision 运行产物
+result/
+mapdata.json
+trace_epoch*.json
